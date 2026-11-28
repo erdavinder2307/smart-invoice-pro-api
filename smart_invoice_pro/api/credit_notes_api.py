@@ -21,6 +21,8 @@ import copy
 import uuid
 from datetime import datetime
 
+from azure.core import MatchConditions
+from azure.cosmos.exceptions import CosmosAccessConditionFailedError, CosmosHttpResponseError
 from flask import Blueprint, current_app, jsonify, make_response, request
 
 from smart_invoice_pro.api.invoice_generation import branding_for_document, build_invoice_pdf
@@ -46,6 +48,10 @@ credit_notes_blueprint = Blueprint('credit_notes', __name__)
 
 # Invoice statuses a note may be raised against: issued and not cancelled.
 NOTEABLE_STATUSES = {'Issued', 'Partially Paid', 'Paid', 'Overdue'}
+
+# A write guarded by the _etag it read is retried on fresh data this many times, then answered 409.
+MAX_WRITE_ATTEMPTS = 3
+_RETRY = object()
 
 
 def _now():
@@ -106,8 +112,47 @@ def _customer_and_products(customer_id, tenant_id):
     return customer, products
 
 
+class _Conflict(Exception):
+    """Cosmos answered 412: the document changed since it was read."""
+
+
+def _replace_if_unchanged(container, doc):
+    """Replace [doc] only if it is still as it was read (its _etag; SELECT * returns it), else _Conflict."""
+    guard = {'etag': doc['_etag'], 'match_condition': MatchConditions.IfNotModified} if doc.get('_etag') else {}
+    try:
+        container.replace_item(item=doc['id'], body=doc, **guard)
+    except CosmosHttpResponseError as exc:
+        if isinstance(exc, CosmosAccessConditionFailedError) or getattr(exc, 'status_code', None) == 412:
+            raise _Conflict() from exc
+        raise
+
+
 def _save_invoice(invoice):
-    invoices_container.replace_item(item=invoice['id'], body=invoice)
+    _replace_if_unchanged(invoices_container, invoice)
+
+
+def _save_note(note):
+    _replace_if_unchanged(credit_notes_container, note)
+
+
+def _conflict_response():
+    return jsonify({'error': 'The invoice or credit note was changed by another request while this one was '
+                             'being saved. Nothing was applied; reload and try again.'}), 409
+
+
+def _cancel_unissued(note):
+    """Cancel a note whose invoice write lost a race: it was never applied and holds a serial number."""
+    now = _now()
+    note.update({'status': 'Cancelled', 'applied_to_invoice': 0.0, 'unapplied_amount': 0.0,
+                 'cancel_reason': 'Not issued: the invoice was changed by another request while this '
+                                  'note was being saved.',
+                 'cancelled_at': now, 'cancelled_by': getattr(request, 'user_id', None), 'updated_at': now})
+    try:
+        credit_notes_container.replace_item(item=note['id'], body=note)  # nobody else holds this note yet
+    except Exception:
+        current_app.logger.error("could not cancel unissued credit note id=%s tenant_id=%s",
+                                 note['id'], note.get('tenant_id'))
+        raise
 
 
 # ── Create ────────────────────────────────────────────────────────────────────
@@ -141,6 +186,18 @@ def create_credit_note():
     if errors:
         return jsonify({'error': 'Validation failed', 'details': errors}), 400
 
+    for _ in range(MAX_WRITE_ATTEMPTS):
+        result = _issue_note(data, tenant_id, note_type, reason, note_date)
+        if result is not _RETRY:
+            return result
+    return _conflict_response()
+
+
+def _issue_note(data, tenant_id, note_type, reason, note_date):
+    """One attempt at issuing the note, on freshly read data. Returns the response, or _RETRY when
+    the invoice changed under it (412) and the note had to be cancelled."""
+    # The invoice is read before its notes: a note a concurrent request has already created is
+    # then either in the cap check below or its invoice write has moved this invoice's ETag.
     invoice = _load_invoice(data['invoice_id'], tenant_id)
     if invoice is None:
         return jsonify({'error': 'Validation failed', 'details': {'invoice_id': 'Invoice not found.'}}), 400
@@ -218,8 +275,14 @@ def create_credit_note():
     note['unapplied_amount'] = round(totals['total_amount'] - applied, 2) if note_type == 'credit' else 0.0
     updated_invoice['updated_at'] = now
 
+    # Note first, so another request's cap check sees it; the ETag-guarded invoice write commits it.
+    # A note that loses that race is cancelled (it holds a serial number), never left live.
     credit_notes_container.create_item(body=note)
-    _save_invoice(updated_invoice)
+    try:
+        _save_invoice(updated_invoice)
+    except _Conflict:
+        _cancel_unissued(note)
+        return _RETRY
 
     label = 'Debit' if note_type == 'debit' else 'Credit'
     log_audit('credit_note', 'create', note['id'], None, note,
@@ -353,29 +416,48 @@ def cancel_credit_note(note_id):
     reason = str(data.get('reason') or '').strip()
     if not reason:
         return jsonify({'error': 'Validation failed', 'details': {'reason': 'Reason is required'}}), 400
-    note = _load_note(note_id, request.tenant_id)
-    if note is None:
-        return jsonify({'error': 'Credit note not found'}), 404
-    if not is_live(note):
-        return jsonify({'error': 'Credit note is already cancelled'}), 409
-    if _num(note.get('refunded_amount')) > 0:
-        return jsonify({'error': 'Cannot cancel a note with recorded refunds. Reverse the refunds first.'}), 409
+    # The note is cancelled first, guarded by its ETag: of two concurrent cancels (or a cancel racing
+    # a refund) only one can win, so the invoice is reversed at most once.
+    for _ in range(MAX_WRITE_ATTEMPTS):
+        note = _load_note(note_id, request.tenant_id)
+        if note is None:
+            return jsonify({'error': 'Credit note not found'}), 404
+        if not is_live(note):
+            return jsonify({'error': 'Credit note is already cancelled'}), 409
+        if _num(note.get('refunded_amount')) > 0:
+            return jsonify({'error': 'Cannot cancel a note with recorded refunds. Reverse the refunds first.'}), 409
+        before_note = copy.deepcopy(note)
+        now = _now()
+        note.update({'status': 'Cancelled', 'cancel_reason': reason, 'cancelled_at': now,
+                     'cancelled_by': getattr(request, 'user_id', None), 'updated_at': now})
+        try:
+            _save_note(note)
+            break
+        except _Conflict:
+            continue
+    else:
+        return _conflict_response()
 
-    before_note = copy.deepcopy(note)
-    now = _now()
-    note.update({'status': 'Cancelled', 'cancel_reason': reason, 'cancelled_at': now,
-                 'cancelled_by': getattr(request, 'user_id', None), 'updated_at': now})
-    invoice = _load_invoice(note.get('invoice_id'), request.tenant_id)
-    if invoice is not None:
+    for _ in range(MAX_WRITE_ATTEMPTS):
+        invoice = _load_invoice(note.get('invoice_id'), request.tenant_id)
+        if invoice is None:
+            break
         before_invoice = copy.deepcopy(invoice)
         updated_invoice = reverse_note(invoice, note)
         updated_invoice['updated_at'] = now
-        _save_invoice(updated_invoice)
+        try:
+            _save_invoice(updated_invoice)
+        except _Conflict:
+            continue
         log_audit('invoice', 'update', invoice['id'], before_invoice, updated_invoice,
                   user_id=getattr(request, 'user_id', None), tenant_id=request.tenant_id,
                   entity_label=invoice.get('invoice_number'),
                   summary=f"Note {note.get('note_number')} cancelled: balance due ₹{updated_invoice['balance_due']:,.2f}")
-    credit_notes_container.replace_item(item=note['id'], body=note)
+        break
+    else:
+        # The invoice could not be updated: put the note back (it is cancelled, so nothing else can change it).
+        credit_notes_container.replace_item(item=before_note['id'], body=before_note)
+        return _conflict_response()
     log_audit('credit_note', 'cancel', note['id'], before_note, note,
               user_id=getattr(request, 'user_id', None), tenant_id=request.tenant_id,
               entity_label=note.get('note_number'),
@@ -415,31 +497,38 @@ def refund_credit_note(note_id):
     if parse_iso_date(data['payment_date']) is None:
         return jsonify({'error': 'Validation failed', 'details': {'payment_date': 'Must be YYYY-MM-DD'}}), 400
 
-    note = _load_note(note_id, request.tenant_id)
-    if note is None:
-        return jsonify({'error': 'Credit note not found'}), 404
-    if not is_live(note):
-        return jsonify({'error': 'Cannot refund a cancelled note'}), 409
-    if note.get('note_type') != 'credit':
-        return jsonify({'error': 'Only a credit note can be refunded'}), 409
-    unapplied = round(_num(note.get('total_amount')) - _num(note.get('applied_to_invoice'))
-                      - _num(note.get('refunded_amount')), 2)
-    if amount > unapplied + 0.005:
-        return jsonify({'error': 'Validation failed', 'details': {
-            'amount': f'Exceeds the unapplied credit of {unapplied:.2f}'}}), 400
+    for _ in range(MAX_WRITE_ATTEMPTS):
+        note = _load_note(note_id, request.tenant_id)
+        if note is None:
+            return jsonify({'error': 'Credit note not found'}), 404
+        if not is_live(note):
+            return jsonify({'error': 'Cannot refund a cancelled note'}), 409
+        if note.get('note_type') != 'credit':
+            return jsonify({'error': 'Only a credit note can be refunded'}), 409
+        unapplied = round(_num(note.get('total_amount')) - _num(note.get('applied_to_invoice'))
+                          - _num(note.get('refunded_amount')), 2)
+        if amount > unapplied + 0.005:
+            return jsonify({'error': 'Validation failed', 'details': {
+                'amount': f'Exceeds the unapplied credit of {unapplied:.2f}'}}), 400
 
-    before = copy.deepcopy(note)
-    entry = {
-        'id': str(uuid.uuid4()), 'amount': round(amount, 2), 'payment_mode': data['payment_mode'],
-        'payment_date': data['payment_date'], 'reference': str(data.get('reference') or ''),
-        'notes': str(data.get('notes') or ''), 'recorded_at': _now(),
-        'recorded_by': getattr(request, 'user_id', None),
-    }
-    note.setdefault('refund_history', []).append(entry)
-    note['refunded_amount'] = round(_num(note.get('refunded_amount')) + amount, 2)
-    note['unapplied_amount'] = round(unapplied - amount, 2)
-    note['updated_at'] = _now()
-    credit_notes_container.replace_item(item=note['id'], body=note)
+        before = copy.deepcopy(note)
+        entry = {
+            'id': str(uuid.uuid4()), 'amount': round(amount, 2), 'payment_mode': data['payment_mode'],
+            'payment_date': data['payment_date'], 'reference': str(data.get('reference') or ''),
+            'notes': str(data.get('notes') or ''), 'recorded_at': _now(),
+            'recorded_by': getattr(request, 'user_id', None),
+        }
+        note.setdefault('refund_history', []).append(entry)
+        note['refunded_amount'] = round(_num(note.get('refunded_amount')) + amount, 2)
+        note['unapplied_amount'] = round(unapplied - amount, 2)
+        note['updated_at'] = _now()
+        try:
+            _save_note(note)    # ETag-guarded: a refund or cancel that landed meanwhile is re-checked, not overwritten
+            break
+        except _Conflict:
+            continue
+    else:
+        return _conflict_response()
     log_audit_event({
         'action': 'REFUND_RECORDED', 'entity': 'credit_note', 'entity_id': note['id'],
         'entity_label': note.get('note_number'), 'before': before, 'after': note,
